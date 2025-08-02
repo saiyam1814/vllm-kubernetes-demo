@@ -1,0 +1,122 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-cpu
+  labels:
+    app: vllm-cpu
+    version: v1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vllm-cpu
+  template:
+    metadata:
+      labels:
+        app: vllm-cpu
+        version: v1
+    spec:
+      containers:
+      - name: vllm-server
+        image: python:3.11-slim
+        ports:
+        - containerPort: 8000
+          name: http
+        env:
+        - name: CUDA_VISIBLE_DEVICES
+          value: ""
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          apt-get update && apt-get install -y gcc g++ curl && \
+          pip install --no-cache-dir fastapi==0.104.1 uvicorn==0.24.0 transformers==4.35.2 torch==2.1.1 accelerate==0.24.1 pydantic==2.5.0 && \
+          cat > /app/server.py << 'EOF'
+          from fastapi import FastAPI
+          from transformers import AutoTokenizer, AutoModelForCausalLM
+          import torch, uvicorn, time, logging
+          from pydantic import BaseModel
+          from typing import List, Optional
+          
+          logging.basicConfig(level=logging.INFO)
+          app = FastAPI(title="vLLM CPU Demo")
+          model, tokenizer = None, None
+          
+          def load_model():
+              global model, tokenizer
+              model_name = "gpt2"
+              tokenizer = AutoTokenizer.from_pretrained(model_name, padding_side='left')
+              model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.float32)
+              if tokenizer.pad_token is None:
+                  tokenizer.pad_token = tokenizer.eos_token
+          
+          class CompletionRequest(BaseModel):
+              model: str
+              prompt: str
+              max_tokens: Optional[int] = 50
+              temperature: Optional[float] = 0.7
+          
+          class ChatMessage(BaseModel):
+              role: str
+              content: str
+          
+          class ChatCompletionRequest(BaseModel):
+              model: str
+              messages: List[ChatMessage]
+              max_tokens: Optional[int] = 100
+              temperature: Optional[float] = 0.7
+          
+          @app.on_event("startup")
+          async def startup(): load_model()
+          
+          @app.get("/health")
+          async def health(): return {"status": "healthy"}
+          
+          @app.post("/v1/completions")
+          async def completions(request: CompletionRequest):
+              inputs = tokenizer.encode(request.prompt, return_tensors="pt")
+              with torch.no_grad():
+                  outputs = model.generate(inputs, max_new_tokens=request.max_tokens, 
+                                         temperature=request.temperature, do_sample=True,
+                                         pad_token_id=tokenizer.eos_token_id)
+              response_text = tokenizer.decode(outputs[0], skip_special_tokens=True)
+              return {"id": f"cmpl-{int(time.time())}", "object": "text_completion",
+                     "created": int(time.time()), "model": request.model,
+                     "choices": [{"text": response_text[len(request.prompt):], "index": 0, "finish_reason": "stop"}]}
+          
+          @app.post("/v1/chat/completions")
+          async def chat_completions(request: ChatCompletionRequest):
+              last_message = request.messages[-1].content
+              inputs = tokenizer.encode(last_message, return_tensors="pt")
+              with torch.no_grad():
+                  outputs = model.generate(inputs, max_new_tokens=request.max_tokens,
+                                         temperature=request.temperature, do_sample=True,
+                                         pad_token_id=tokenizer.eos_token_id)
+              response_text = tokenizer.decode(outputs[0], skip_special_tokens=True)
+              return {"id": f"chatcmpl-{int(time.time())}", "object": "chat.completion",
+                     "created": int(time.time()), "model": request.model,
+                     "choices": [{"message": {"role": "assistant", "content": response_text[len(last_message):].strip()},
+                                "index": 0, "finish_reason": "stop"}]}
+          
+          if __name__ == "__main__":
+              uvicorn.run(app, host="0.0.0.0", port=8000)
+          EOF
+          python /app/server.py
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "2"
+            memory: "3Gi"
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 120
+          periodSeconds: 30
